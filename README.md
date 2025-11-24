@@ -2,8 +2,11 @@
 
 An MCP (Model Context Protocol) server for interacting with the Tikalk Time Tracker (https://time.infra.tikalk.dev/).
 
+Built with FastMCP for a clean, decorator-based API.
+
 ## Features
 
+- **login**: Authenticate with email and password
 - **update_time**: Log hours for a specific date and project
 - **get_time_page**: Fetch and view existing time entries for a date
 
@@ -14,27 +17,6 @@ An MCP (Model Context Protocol) server for interacting with the Tikalk Time Trac
    ```bash
    pip install -r requirements.txt
    ```
-3. Copy `.env.example` to `.env` and configure your credentials:
-   ```bash
-   cp .env.example .env
-   ```
-
-## Configuration
-
-You need to provide authentication credentials via environment variables:
-
-| Variable | Description |
-|----------|-------------|
-| `TIMETRACKER_PHPSESSID` | Your PHP session ID (from browser cookies: `tt_PHPSESSID`) |
-| `TIMETRACKER_LOGIN` | Your login email (URL encoded, e.g., `user%40tikalk.com`) |
-| `TIMETRACKER_BASE_URL` | (Optional) Base URL, defaults to `https://time.infra.tikalk.dev` |
-
-### Getting Your Credentials
-
-1. Log in to https://time.infra.tikalk.dev/ in your browser
-2. Open Developer Tools (F12)
-3. Go to Application > Cookies
-4. Copy the values of `tt_PHPSESSID` and `tt_login`
 
 ## Usage with Claude Desktop
 
@@ -45,11 +27,7 @@ Add this to your Claude Desktop configuration (`claude_desktop_config.json`):
   "mcpServers": {
     "timetracker": {
       "command": "python",
-      "args": ["/path/to/mcp_timetracker/server.py"],
-      "env": {
-        "TIMETRACKER_PHPSESSID": "your_session_id",
-        "TIMETRACKER_LOGIN": "your.email%40tikalk.com"
-      }
+      "args": ["/path/to/mcp_timetracker/server.py"]
     }
   }
 }
@@ -65,17 +43,26 @@ Add this to your MCP configuration:
     "timetracker": {
       "command": "python",
       "args": ["server.py"],
-      "cwd": "/path/to/mcp_timetracker",
-      "env": {
-        "TIMETRACKER_PHPSESSID": "your_session_id",
-        "TIMETRACKER_LOGIN": "your.email%40tikalk.com"
-      }
+      "cwd": "/path/to/mcp_timetracker"
     }
   }
 }
 ```
 
 ## Tools
+
+### login
+
+Authenticate with the time tracker. **Call this first before using other tools.**
+
+**Parameters:**
+- `email` (required): Your email address (e.g., user@tikalk.com)
+- `password` (required): Your password
+
+**Example:**
+```
+Use login with email="user@tikalk.com", password="yourpassword"
+```
 
 ### update_time
 
@@ -107,8 +94,19 @@ Run the server directly for testing:
 python server.py
 ```
 
+## Configuration (Optional)
+
+You can optionally pre-configure session credentials via environment variables:
+
+| Variable | Description |
+|----------|-------------|
+| `TIMETRACKER_PHPSESSID` | Pre-configured PHP session ID |
+| `TIMETRACKER_LOGIN` | Pre-configured login email (URL encoded) |
+| `TIMETRACKER_BASE_URL` | (Optional) Base URL, defaults to `https://time.infra.tikalk.dev` |
+
+However, it's recommended to use the `login` tool instead for automatic authentication.
+
 ## Notes
 
-- Session cookies expire periodically; you may need to refresh credentials
-- The server uses HTTPS with SSL verification disabled for compatibility
+- Session is stored in memory and will persist for the duration of the MCP server process
 - Form field names may need adjustment based on the actual time tracker form structure

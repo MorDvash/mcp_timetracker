@@ -3,46 +3,48 @@
 MCP Server for Time Tracker (https://time.infra.tikalk.dev/)
 
 This server provides tools to interact with the Tikalk time tracking system.
+Uses FastMCP for a simpler, decorator-based API.
 """
 
 import os
 import httpx
 from datetime import datetime
-from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import quote
 
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.server.fastmcp import FastMCP
 
-# Configuration - can be set via environment variables
+# Configuration
 BASE_URL = os.getenv("TIMETRACKER_BASE_URL", "https://time.infra.tikalk.dev")
-PHPSESSID = os.getenv("TIMETRACKER_PHPSESSID", "")
-LOGIN_EMAIL = os.getenv("TIMETRACKER_LOGIN", "")
 
-# Create the MCP server
-server = Server("timetracker")
+# Create the FastMCP server
+mcp = FastMCP("timetracker")
+
+# Session storage (in-memory, will be populated by login)
+session = {
+    "phpsessid": os.getenv("TIMETRACKER_PHPSESSID", ""),
+    "login_email": os.getenv("TIMETRACKER_LOGIN", ""),
+    "authenticated": False,
+}
 
 
 def get_cookies() -> str:
     """Build the cookie string for authentication."""
-    if not PHPSESSID or not LOGIN_EMAIL:
+    if not session["phpsessid"] or not session["login_email"]:
         raise ValueError(
-            "Missing authentication credentials. "
-            "Please set TIMETRACKER_PHPSESSID and TIMETRACKER_LOGIN environment variables."
+            "Not authenticated. Please use the 'login' tool first with your email and password."
         )
-    return f"tt_PHPSESSID={PHPSESSID}; tt_login={LOGIN_EMAIL}"
+    return f"tt_PHPSESSID={session['phpsessid']}; tt_login={session['login_email']}"
 
 
-def get_headers(referer_date: str) -> dict:
+def get_headers(referer_path: str = "/time.php") -> dict:
     """Build the headers for the request."""
-    return {
+    headers = {
         "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         "accept-language": "en,en-US;q=0.9,he;q=0.8",
         "cache-control": "max-age=0",
         "content-type": "application/x-www-form-urlencoded",
         "origin": BASE_URL,
-        "referer": f"{BASE_URL}/time.php?date={referer_date}",
+        "referer": f"{BASE_URL}{referer_path}",
         "sec-ch-ua": '"Google Chrome";v="141", "Not?A_Brand";v="8", "Chromium";v="141"',
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"macOS"',
@@ -52,102 +54,168 @@ def get_headers(referer_date: str) -> dict:
         "sec-fetch-user": "?1",
         "upgrade-insecure-requests": "1",
         "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-        "Cookie": get_cookies(),
+    }
+    # Only add cookies if authenticated
+    if session["phpsessid"] and session["login_email"]:
+        headers["Cookie"] = get_cookies()
+    return headers
+
+
+@mcp.tool()
+async def login(email: str, password: str) -> str:
+    """
+    Authenticate with the time tracker using email and password.
+
+    This must be called before using other tools like update_time or get_time_page.
+    The session will be stored for subsequent requests.
+
+    Args:
+        email: Your email address (e.g., user@tikalk.com)
+        password: Your password
+
+    Returns:
+        Success or failure message
+    """
+    url = f"{BASE_URL}/login.php"
+
+    headers = {
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "accept-language": "en,en-US;q=0.9,he;q=0.8",
+        "cache-control": "max-age=0",
+        "content-type": "application/x-www-form-urlencoded",
+        "origin": BASE_URL,
+        "referer": f"{BASE_URL}/login.php",
+        "sec-ch-ua": '"Google Chrome";v="141", "Not?A_Brand";v="8", "Chromium";v="141"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"macOS"',
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-user": "?1",
+        "upgrade-insecure-requests": "1",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
     }
 
+    # Form data for login
+    form_data = {
+        "login": email,
+        "password": password,
+    }
 
-@server.list_tools()
-async def list_tools() -> list[Tool]:
-    """List available tools for time tracking."""
-    return [
-        Tool(
-            name="update_time",
-            description="""Update/add a time entry for a specific date in the time tracker.
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+            response = await client.post(
+                url,
+                headers=headers,
+                data=form_data,
+                follow_redirects=False,  # Don't follow redirects to capture cookies
+            )
 
-Use this tool to log work hours for a project on a specific date.
-The date should be in YYYY-MM-DD format.
-Hours can be decimal (e.g., 8.5 for 8 hours and 30 minutes).
+            # Extract cookies from response
+            cookies = response.cookies
 
-Common projects include internal work, client projects, etc.
-The form data parameters depend on the specific time tracker configuration.""",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "date": {
-                        "type": "string",
-                        "description": "Date for the time entry in YYYY-MM-DD format (e.g., 2025-11-24)",
-                    },
-                    "project": {
-                        "type": "string",
-                        "description": "Project name or ID to log time against",
-                    },
-                    "hours": {
-                        "type": "number",
-                        "description": "Number of hours to log (can be decimal, e.g., 8.5)",
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Description of work performed (optional)",
-                        "default": "",
-                    },
-                    "client": {
-                        "type": "string",
-                        "description": "Client name or ID (optional, depends on time tracker config)",
-                        "default": "",
-                    },
-                },
-                "required": ["date", "project", "hours"],
-            },
-        ),
-        Tool(
-            name="get_time_page",
-            description="""Fetch the time tracking page for a specific date to see current entries.
+            # Also check Set-Cookie headers
+            phpsessid = None
+            login_cookie = None
 
-Use this to check what time entries already exist for a date before adding new ones.""",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "date": {
-                        "type": "string",
-                        "description": "Date to fetch in YYYY-MM-DD format (e.g., 2025-11-24)",
-                    },
-                },
-                "required": ["date"],
-            },
-        ),
-    ]
+            # Get from cookies jar
+            for cookie in cookies.jar:
+                if cookie.name == "tt_PHPSESSID":
+                    phpsessid = cookie.value
+                elif cookie.name == "tt_login":
+                    login_cookie = cookie.value
+
+            # If we got a redirect (302) and cookies, login was successful
+            if response.status_code in [200, 302] and phpsessid:
+                session["phpsessid"] = phpsessid
+                session["login_email"] = login_cookie or quote(email, safe="")
+                session["authenticated"] = True
+
+                return (
+                    f"Successfully logged in!\n"
+                    f"  Email: {email}\n"
+                    f"  Session ID: {phpsessid[:10]}...\n"
+                    f"  Status: Authenticated"
+                )
+            elif response.status_code in [200, 302]:
+                # Try to use the email as login cookie if not provided
+                session["login_email"] = quote(email, safe="")
+
+                # Check if there's a session cookie in the response headers
+                set_cookie_headers = response.headers.get_list("set-cookie")
+                for cookie_header in set_cookie_headers:
+                    if "tt_PHPSESSID=" in cookie_header:
+                        # Extract session ID from header
+                        parts = cookie_header.split(";")[0]
+                        if "=" in parts:
+                            phpsessid = parts.split("=", 1)[1]
+                            session["phpsessid"] = phpsessid
+                            session["authenticated"] = True
+                    if "tt_login=" in cookie_header:
+                        parts = cookie_header.split(";")[0]
+                        if "=" in parts:
+                            login_cookie = parts.split("=", 1)[1]
+                            session["login_email"] = login_cookie
+
+                if session["phpsessid"]:
+                    return (
+                        f"Successfully logged in!\n"
+                        f"  Email: {email}\n"
+                        f"  Session ID: {session['phpsessid'][:10]}...\n"
+                        f"  Status: Authenticated"
+                    )
+                else:
+                    return (
+                        f"Login request completed but no session cookie received.\n"
+                        f"  Status code: {response.status_code}\n"
+                        f"  Response headers: {dict(response.headers)}\n"
+                        f"  This may indicate invalid credentials."
+                    )
+            else:
+                return (
+                    f"Login failed.\n"
+                    f"  Status code: {response.status_code}\n"
+                    f"  Response: {response.text[:500]}"
+                )
+
+    except httpx.RequestError as e:
+        return f"Request error during login: {str(e)}"
 
 
-@server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    """Handle tool calls."""
+@mcp.tool()
+async def update_time(
+    date: str,
+    project: str,
+    hours: float,
+    description: str = "",
+    client: str = ""
+) -> str:
+    """
+    Update/add a time entry for a specific date in the time tracker.
 
-    if name == "update_time":
-        return await handle_update_time(arguments)
-    elif name == "get_time_page":
-        return await handle_get_time_page(arguments)
-    else:
-        return [TextContent(type="text", text=f"Unknown tool: {name}")]
+    Use this tool to log work hours for a project on a specific date.
+    You must call 'login' first before using this tool.
 
+    Args:
+        date: Date for the time entry in YYYY-MM-DD format (e.g., 2025-11-24)
+        project: Project name or ID to log time against
+        hours: Number of hours to log (can be decimal, e.g., 8.5)
+        description: Description of work performed (optional)
+        client: Client name or ID (optional)
 
-async def handle_update_time(arguments: dict) -> list[TextContent]:
-    """Handle the update_time tool call."""
-    date = arguments.get("date")
-    project = arguments.get("project")
-    hours = arguments.get("hours")
-    description = arguments.get("description", "")
-    client = arguments.get("client", "")
+    Returns:
+        Success or failure message
+    """
+    if not session["authenticated"] and not session["phpsessid"]:
+        return "Not authenticated. Please use the 'login' tool first with your email and password."
 
     # Validate date format
     try:
         datetime.strptime(date, "%Y-%m-%d")
     except ValueError:
-        return [TextContent(
-            type="text",
-            text=f"Invalid date format: {date}. Please use YYYY-MM-DD format."
-        )]
+        return f"Invalid date format: {date}. Please use YYYY-MM-DD format."
 
-    # Build form data - adjust field names based on actual form requirements
+    # Build form data
     form_data = {
         "project": project,
         "hours": str(hours),
@@ -159,103 +227,83 @@ async def handle_update_time(arguments: dict) -> list[TextContent]:
     url = f"{BASE_URL}/time.php?date={date}"
 
     try:
-        async with httpx.AsyncClient(verify=False, timeout=30.0) as client_http:
-            response = await client_http.post(
+        async with httpx.AsyncClient(verify=False, timeout=30.0) as http_client:
+            response = await http_client.post(
                 url,
-                headers=get_headers(date),
+                headers=get_headers(f"/time.php?date={date}"),
                 data=form_data,
                 follow_redirects=True,
             )
 
             if response.status_code == 200:
-                return [TextContent(
-                    type="text",
-                    text=f"Successfully submitted time entry:\n"
-                         f"  Date: {date}\n"
-                         f"  Project: {project}\n"
-                         f"  Hours: {hours}\n"
-                         f"  Description: {description}\n"
-                         f"  Response status: {response.status_code}"
-                )]
+                return (
+                    f"Successfully submitted time entry:\n"
+                    f"  Date: {date}\n"
+                    f"  Project: {project}\n"
+                    f"  Hours: {hours}\n"
+                    f"  Description: {description}\n"
+                    f"  Response status: {response.status_code}"
+                )
             else:
-                return [TextContent(
-                    type="text",
-                    text=f"Failed to submit time entry. Status: {response.status_code}\n"
-                         f"Response: {response.text[:500]}"
-                )]
+                return (
+                    f"Failed to submit time entry. Status: {response.status_code}\n"
+                    f"Response: {response.text[:500]}"
+                )
 
     except httpx.RequestError as e:
-        return [TextContent(
-            type="text",
-            text=f"Request error: {str(e)}"
-        )]
+        return f"Request error: {str(e)}"
     except ValueError as e:
-        return [TextContent(
-            type="text",
-            text=f"Configuration error: {str(e)}"
-        )]
+        return f"Configuration error: {str(e)}"
 
 
-async def handle_get_time_page(arguments: dict) -> list[TextContent]:
-    """Handle the get_time_page tool call."""
-    date = arguments.get("date")
+@mcp.tool()
+async def get_time_page(date: str) -> str:
+    """
+    Fetch the time tracking page for a specific date to see current entries.
+
+    Use this to check what time entries already exist for a date before adding new ones.
+    You must call 'login' first before using this tool.
+
+    Args:
+        date: Date to fetch in YYYY-MM-DD format (e.g., 2025-11-24)
+
+    Returns:
+        Page content showing existing time entries
+    """
+    if not session["authenticated"] and not session["phpsessid"]:
+        return "Not authenticated. Please use the 'login' tool first with your email and password."
 
     # Validate date format
     try:
         datetime.strptime(date, "%Y-%m-%d")
     except ValueError:
-        return [TextContent(
-            type="text",
-            text=f"Invalid date format: {date}. Please use YYYY-MM-DD format."
-        )]
+        return f"Invalid date format: {date}. Please use YYYY-MM-DD format."
 
     url = f"{BASE_URL}/time.php?date={date}"
 
     try:
-        async with httpx.AsyncClient(verify=False, timeout=30.0) as client_http:
-            response = await client_http.get(
+        async with httpx.AsyncClient(verify=False, timeout=30.0) as http_client:
+            response = await http_client.get(
                 url,
-                headers=get_headers(date),
+                headers=get_headers(f"/time.php?date={date}"),
                 follow_redirects=True,
             )
 
             if response.status_code == 200:
-                # Return a summary of the page content
-                return [TextContent(
-                    type="text",
-                    text=f"Time tracking page for {date}:\n"
-                         f"Status: {response.status_code}\n"
-                         f"Content length: {len(response.text)} chars\n\n"
-                         f"Page content (first 2000 chars):\n{response.text[:2000]}"
-                )]
+                return (
+                    f"Time tracking page for {date}:\n"
+                    f"Status: {response.status_code}\n"
+                    f"Content length: {len(response.text)} chars\n\n"
+                    f"Page content (first 2000 chars):\n{response.text[:2000]}"
+                )
             else:
-                return [TextContent(
-                    type="text",
-                    text=f"Failed to fetch time page. Status: {response.status_code}"
-                )]
+                return f"Failed to fetch time page. Status: {response.status_code}"
 
     except httpx.RequestError as e:
-        return [TextContent(
-            type="text",
-            text=f"Request error: {str(e)}"
-        )]
+        return f"Request error: {str(e)}"
     except ValueError as e:
-        return [TextContent(
-            type="text",
-            text=f"Configuration error: {str(e)}"
-        )]
-
-
-async def main():
-    """Run the MCP server."""
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            server.create_initialization_options(),
-        )
+        return f"Configuration error: {str(e)}"
 
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    mcp.run()
